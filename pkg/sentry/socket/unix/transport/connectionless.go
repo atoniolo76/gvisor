@@ -18,6 +18,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -114,6 +115,10 @@ func (e *connectionlessEndpoint) SendMsg(ctx context.Context, data [][]byte, c C
 	defer connected.Release(ctx)
 
 	e.Lock()
+	if e.writeShutdown {
+		e.Unlock()
+		return 0, nil, syserr.ErrClosedForSend
+	}
 	n, notify, err := connected.Send(ctx, data, c, Address{Addr: e.path})
 	e.Unlock()
 
@@ -145,6 +150,13 @@ func (e *connectionlessEndpoint) Connect(ctx context.Context, server BoundEndpoi
 	e.Unlock()
 
 	return nil
+}
+
+// Shutdown implements Endpoint.Shutdown. The peer of a datagram socket is
+// unaffected by the socket shutting down its write side: only local sends
+// start failing (see unix_shutdown() in net/unix/af_unix.c).
+func (e *connectionlessEndpoint) Shutdown(flags tcpip.ShutdownFlags) *syserr.Error {
+	return e.shutdown(flags, false /* closePeerRead */)
 }
 
 // Listen starts listening on the connection.
