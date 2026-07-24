@@ -15,7 +15,9 @@
 #include "test/syscalls/linux/socket_unix_non_stream.h"
 
 #include <stdio.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/un.h>
 
 #include "gtest/gtest.h"
@@ -249,6 +251,52 @@ TEST_P(UnixNonStreamSocketPairTest, SendTimeout) {
     if (ret == -1) {
       break;
     }
+  }
+}
+
+// Shutting down writes fails subsequent sends with EPIPE, and must not
+// affect the peer's receive side on datagram sockets: messages sent before
+// the shutdown remain readable, and afterwards the peer sees EAGAIN, not
+// EOF. On seqpacket sockets, the shutdown propagates: once the queue is
+// drained, the peer reads EOF.
+TEST_P(UnixNonStreamSocketPairTest, PeerWriteShutdown) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  int type;
+  socklen_t length = sizeof(type);
+  ASSERT_THAT(
+      getsockopt(sockets->first_fd(), SOL_SOCKET, SO_TYPE, &type, &length),
+      SyscallSucceeds());
+
+  char sent_data[3] = {'a', 'b', 'c'};
+  ASSERT_THAT(
+      RetryEINTR(send)(sockets->second_fd(), sent_data, sizeof(sent_data), 0),
+      SyscallSucceedsWithValue(sizeof(sent_data)));
+
+  ASSERT_THAT(shutdown(sockets->second_fd(), SHUT_WR), SyscallSucceeds());
+
+  // Sends after the shutdown fail with EPIPE.
+  EXPECT_THAT(RetryEINTR(send)(sockets->second_fd(), sent_data,
+                               sizeof(sent_data), MSG_NOSIGNAL),
+              SyscallFailsWithErrno(EPIPE));
+
+  // The message sent before the shutdown is still readable.
+  char received_data[sizeof(sent_data)] = {};
+  ASSERT_THAT(RetryEINTR(recv)(sockets->first_fd(), received_data,
+                               sizeof(received_data), MSG_DONTWAIT),
+              SyscallSucceedsWithValue(sizeof(sent_data)));
+  EXPECT_EQ(memcmp(sent_data, received_data, sizeof(sent_data)), 0);
+
+  // With the queue drained, seqpacket sockets see the propagated shutdown
+  // (EOF); datagram sockets, which have no connection semantics, do not.
+  if (type == SOCK_SEQPACKET) {
+    EXPECT_THAT(RetryEINTR(recv)(sockets->first_fd(), received_data,
+                                 sizeof(received_data), MSG_DONTWAIT),
+                SyscallSucceedsWithValue(0));
+  } else {
+    EXPECT_THAT(RetryEINTR(recv)(sockets->first_fd(), received_data,
+                                 sizeof(received_data), MSG_DONTWAIT),
+                SyscallFailsWithErrno(EAGAIN));
   }
 }
 
