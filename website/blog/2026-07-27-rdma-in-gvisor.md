@@ -35,32 +35,6 @@ via `uverbs` character devices.
 <figcaption>Figure 1: <code>uverbs</code> provides direct access to the NIC hardware. In a RDMA transfer, a work queue element (WQE) is created by the application, the message gets sent over the NIC, acknowledged by the peer, and propogated back to the application as a completion queue element (CQE). RDMA sets up persistent send queues (SQ) and receive queues (RQ) that together form a queue pair (QP).</figcaption>
 </figure>
 
-## The gVisor Container Runtime
-
-[gVisor](https://gvisor.dev/) is a container runtime for sandboxed
-applications. Containers run user application code as a guest process and
-intercept all syscalls to the kernel. gVisor traps syscalls and emulates them
-in a user-space kernel called the Sentry. For example, memory management,
-networking, and fetching files from the host filesystem (via
-[gofer](https://gvisor.dev/docs/user_guide/filesystem/)) are all handled in the
-Sentry process: nothing has to go directly to the host kernel.
-
-Proxies for devices like GPUs are an exception to the emulation rule: they pass
-syscalls through to the host kernel. For example, a containerized application
-calls `cudaMemcpy()`, which issues an `ioctl` on a GPU device. gVisor:
-
-1.  Traps syscall and routes it to the correct handler based on command number.
-2.  Translates the application's GPU device
-    [file descriptor](https://en.wikipedia.org/wiki/File_descriptor) (FD) to a
-    host GPU device FD.
-3.  Issues the `ioctl` against the kernel and copied the result back out to the
-    application.
-
-<figure>
-<img src="/assets/images/2026-07-27-rdma-in-gvisor-gvisor-space.png" alt="gVisor spaces">
-<figcaption>Figure 2: The "Sentry" runs as a separate process in the gVisor sandbox. gVisor's sentry traps syscalls from the containerized application to the host kernel. Most of these syscalls are emulated in the Sentry; however, ioctls to GPU devices are forwarded to the host.</figcaption>
-</figure>
-
 ## Supporting GPUDirect RDMA in gVisor
 
 [Supporting RDMA with InfiniBand](https://github.com/google/gvisor/issues/10906)
@@ -68,7 +42,7 @@ is a highly-requested feature. Our target implementation adds a `RDMAProxy`
 syscall interface to gVisor and forwards RDMA syscalls through to the host
 kernel.
 
-My goal is to match the peak bandwidth performance of gVisor RDMA to
+Our goal is to match the peak bandwidth performance of gVisor RDMA to
 [`runc`](https://github.com/opencontainers/runc) with a 10% margin. `runc` is a
 popular container runtime that lacks the security isolation of gVisor, and all
 RDMA syscalls work out of the box.
@@ -93,7 +67,7 @@ physical pages into one logical range for transmission or reception of data.
 
 <figure>
 <img src="/assets/images/2026-07-27-rdma-in-gvisor-scatter_gather.png" alt="Scatter-gather list">
-<figcaption>Figure 3: The RDMA NICs map 1:1 to every GPU on the host. During memory registration, <code>uverbs</code> programs the NIC with a scatter-gather list of memory regions to be used in RDMA. The scatter-gather list contains virtual addresses and the corresponding length of physically contiguous memory starting at that address.</figcaption>
+<figcaption>Figure 2: The RDMA NICs map 1:1 to every GPU on the host. During memory registration, <code>uverbs</code> programs the NIC with a scatter-gather list of memory regions to be used in RDMA. The scatter-gather list contains virtual addresses and the corresponding length of physically contiguous memory starting at that address.</figcaption>
 </figure>
 
 RDMA is designed to bypass the kernel in the data-path (hot-path) of a RDMA
@@ -114,16 +88,16 @@ kernel-mode RDMA driver.
 
 <figure>
 <img src="/assets/images/2026-07-27-rdma-in-gvisor-address-resolution-gvisor.png" alt="Address resolution in gVisor">
-<figcaption>Figure 4: The sentry translates application virtual addresses to an internal virtual address backed by host memory. An application issues a call to <code>ibv_reg_mr()</code>, but the virtual address can overlap between separate CUDA processes. The sentry now maps process-specific addresses to a single host address, causing a fatal collision when <code>ibv_reg_mr()</code> gets forwarded to the NVIDIA kernel module.</figcaption>
+<figcaption>Figure 3: The sentry translates application virtual addresses to an internal virtual address backed by host memory. An application issues a call to <code>ibv_reg_mr()</code>, but the virtual address can overlap between separate CUDA processes. The sentry now maps process-specific addresses to a single host address, causing a fatal collision when <code>ibv_reg_mr()</code> gets forwarded to the NVIDIA kernel module.</figcaption>
 </figure>
 
 ## Using DMABUF to Bypass Memory Collisions
 
-In my initial implementation, NCCL gets wedged during memory registration:
+In our initial implementation, NCCL gets wedged during memory registration:
 
 <figure>
 <pre><code>NCCL Couldn't register memory region with regattr. RC: -14, ERROR: Bad address</code></pre>
-<figcaption>Figure 5: NCCL is the NVIDIA Collective Communications Library, commonly used in multi-node training.</figcaption>
+<figcaption>Figure 4: NCCL is the NVIDIA Collective Communications Library, commonly used in multi-node training.</figcaption>
 </figure>
 
 On a machine with multiple GPUs, each GPU device has its own virtual address
@@ -132,18 +106,22 @@ right device for a VA range, CUDA creates a separate application process for
 each GPU, and the NVIDIA kernel module checks the calling process's identifier
 (PID).
 
-In gVisor, the sentry traps all syscalls and passes them through to the kernel.
-`ibv_reg_mr()` calls from logically different processes get multiplexed into a
-single process's syscalls, causing a fatal address collision.
+Unlike most gVisor syscall handlers, `rdmaproxy` is an exception that proxies
+specific `uverbs` operations to the host RDMA driver. As a result,
+`ibv_reg_mr()` calls from logically different application processes are issued
+by the single Sentry host process, causing a fatal address collision.
 
 One solution is to transform the Sentry from a single process architecture to a
 multi-process architecture, which is a massive rewrite. NVIDIA's main RDMA
 documentation mentions only a single mechanism, the
 [`nvidia-peermem`](https://docs.nvidia.com/cuda/gpudirect-rdma/index.html#using-nvidia-peermem)
-kernel module, for performing GPUDirect RDMA. However, I did a little digging
+kernel module, for performing GPUDirect RDMA. However, we did a little digging
 into the NCCL environment variables for RDMA and noticed a second, hidden
 flavor of GPUDirect RDMA:
 [DMABUF](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-dmabuf-enable).
+NCCL now enables DMABUF by default when the platform supports it and considers
+`nvidia-peermem` legacy. NCCL used `nvidia-peermem` as a fallback because our
+syscall surface area did not yet support DMABUF.
 
 DMABUF leverages the existing
 [`dma-buf`](https://docs.kernel.org/driver-api/dma-buf.html#shared-dma-buffers)
@@ -159,10 +137,14 @@ sentry without rewriting any architecture.
 
 <figure>
 <img src="/assets/images/2026-07-27-rdma-in-gvisor-dmabuf.png" alt="DMABUF">
-<figcaption>Figure 6: The exporter creates a DMABUF object and installs it in the kernel using the <code>dma-buf</code> subsystem. A file descriptor is shared to the application and then the <code>uverbs</code> subsystem, which can import the DMABUF object.</figcaption>
+<figcaption>Figure 5: The exporter creates a DMABUF object and installs it in the kernel using the <code>dma-buf</code> subsystem. A file descriptor is shared to the application and then the <code>uverbs</code> subsystem, which can import the DMABUF object.</figcaption>
 </figure>
 
 ## Networking Challenges
+
+`rdmaproxy` works with both `--network=sandbox` and `--network=host`. When
+using a separate container network namespace, the `runsc` caller must move the
+RDMA network devices into that namespace after creating the sandbox.
 
 When do two hosts connect to set up RDMA? What data gets exchanged during the
 bootstrap (handshake) step? How are network devices identified within a cluster
@@ -213,7 +195,7 @@ out-of-order, which reduces congestion for large AWS datacenters.
 Since the EFA interface is quite similar to InfiniBand, replicating the syscall
 shim was easy except for a few issues with the
 [`aws-ofi-nccl` plugin](https://github.com/aws/aws-ofi-nccl). AWS only started
-allowing DMABUF two months before this post, and my image's NCCL version
+allowing DMABUF two months before this post, and our image's NCCL version
 pre-dated the release that removed the
 [feature gate](https://github.com/aws/aws-ofi-nccl/commit/0f285d5670cd6b38bd742def645979041ac373b6).
 Next, the kernel version gVisor presents was gated by the plugin, but
@@ -235,13 +217,13 @@ for their virtual machines.
 occur?**
 
 For a single all-reduce operation, the RDMA setup happens once upfront and NCCL
-can reuse this setup for multiple collective operations. Below, I am running a
+can reuse this setup for multiple collective operations. Below, we are running a
 [multi-node benchmark](https://github.com/modal-labs/multinode-training-guide/tree/main/benchmark)
 on an all-reduce operation transferring 4.0 GB of data over 50 trials.
 
 <figure>
 <img src="/assets/images/2026-07-27-rdma-in-gvisor-perfetto-trace.png" alt="CUDA trace">
-<figcaption>Figure 7: Perfetto trace of an all-reduce benchmark profiling gVisor syscalls, <code>uverbs</code> <code>ioctl()</code> calls, and CUDA calls. <code>RM_ALLOC</code> is called in the first group of <code>uverbs</code> <code>ioctl()</code> calls but not in the second group, hinting that all 50 trials executed during the ~250ms gap in <code>uverbs</code>/CUDA <code>ioctl()</code> calls.</figcaption>
+<figcaption>Figure 6: In the highlighted ~250ms <code>ioctl()</code> gap, eight different Torch application processes call <code>futex</code>, waiting for a WAKE signal from the CUDA driver's event-handler thread. During this time, all 50 collective operations are running, and the GPU command processor raises an interrupt when the 50th event completes.</figcaption>
 </figure>
 
 The span of setup + transfer + teardown takes about 2s in total. RDMA setup
@@ -256,27 +238,22 @@ couple of Gbps of variance.
 
 Instance Type    | Busbw         | Algbw
 ---------------- | ------------- | -------------
-Crusoe B200s     | `873.1 Gbps`  | `465.7 Gbps`
 Oracle B200s     | `5536.8 Gbps` | `2953.0 Gbps`
 GCP B200s        | `4931.7 Gbps` | `2630.3 Gbps`
 Whitefiber H200s | `3836.4 Gbps` | `2046.1 Gbps`
+{:style="margin-bottom: 2em"}
 
 Here are our team's PRs for those interested:
 
 1.  [Mounting RDMA files from `sysfs` in the container](https://github.com/google/gvisor/pull/13712)
 2.  [Supporting DMABUF in `nvproxy`](https://github.com/google/gvisor/pull/13736)
 3.  [Adding `RDMAProxy` interface and plugin for Mellanox ConnectX devices](https://github.com/google/gvisor/pull/13779)
+4.  [Adding AWS EFA support to `rdmaproxy`](https://github.com/google/gvisor/pull/13882)
 
-I predict that RDMA network cards will continue to increase in bandwidth, and
-my hope is that hardware production expands across multiple manufacturers.
+We predict that RDMA network cards will continue to increase in bandwidth, and
+our hope is that hardware production expands across multiple manufacturers.
 Google is partnering with Intel to manufacture custom
 [NICs](https://cloud.google.com/blog/topics/systems/introducing-falcon-a-reliable-low-latency-hardware-transport)
 for their TPUs. gVisor is already working on
 [supporting Falcon hardware](https://github.com/google/gvisor/issues/13686),
 which is very exciting!
-
-I want to thank the team at [Modal](https://modal.com) who collaborated with me
-on this project: Ayush Ranjan, the gVisor maintainer, and Peyton Walters, my
-internship mentor. Thank you Ayush, Erik Dunteman, Marmik Chaudhari, Abinaya
-Dinesh, Ben O'Keefe, and Rahul Chalamala for providing helpful feedback on this
-post.
