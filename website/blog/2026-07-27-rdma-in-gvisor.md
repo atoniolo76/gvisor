@@ -144,7 +144,8 @@ sentry without rewriting any architecture.
 
 `rdmaproxy` works with both `--network=sandbox` and `--network=host`. When
 using a separate container network namespace, the `runsc` caller must move the
-RDMA network devices into that namespace after creating the sandbox.
+RDMA network devices into that namespace after creating the sandbox, then
+restore their IP addresses and required routes before connecting queue pairs.
 
 When do two hosts connect to set up RDMA? What data gets exchanged during the
 bootstrap (handshake) step? How are network devices identified within a cluster
@@ -176,8 +177,8 @@ out of the host namespace, the kernel clears the IP addresses. Nothing in the
 container assigns IP addresses to the interfaces, causing GIDs to be
 unpopulated and `ibv_modify_qp()` to fail.
 
-Our solution requires manually assigning the IP addresses if a user decides to
-move RDMA interfaces into the container. The problem was particularly
+Our solution requires manually assigning the IP addresses and routes if a user
+decides to move RDMA interfaces into the container. The problem was particularly
 challenging to debug: as IP addresses disappear, moving them back into the host
 namespace fails to restore them, and your testing nodes are cooked!
 
